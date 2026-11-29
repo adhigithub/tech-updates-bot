@@ -1,8 +1,8 @@
-name: Weekly Tech Digest
+name: Daily Tech Pick
 
 on:
   schedule:
-    - cron: "0 14 * * 1"   # Mondays 14:00 UTC = 8am Central (CST)
+    - cron: "0 14 * * *"   # every day 14:00 UTC = 8am Central (CST)
   workflow_dispatch:        # lets you run it manually from the Actions tab
 
 permissions:
@@ -22,7 +22,8 @@ jobs:
         run: python digest.py
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Save seen items (prevents repeats)
