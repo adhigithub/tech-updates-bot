@@ -3,16 +3,15 @@
 Daily Tech Pick -> Discord.
 
 Every day: reads tech news sites, picks ONE new technology or update you
-haven't seen yet, has an LLM (Grok by default) explain it in simple words,
+haven't seen yet, has Groq explain it in simple words,
 and posts it to a Discord webhook.
 
 Standard library only: no pip install needed.
 
 Env vars:
   DISCORD_WEBHOOK_URL  (required to post; otherwise prints to stdout)
-  LLM_API_KEY          (your Grok/xAI key; writes the simple explanation)
-  LLM_MODEL            (optional; defaults to DEFAULT_LLM_MODEL below)
-  LLM_BASE_URL         (optional; defaults to xAI's API)
+  LLM_API_KEY          (your Groq key, starts with "gsk_")
+  LLM_MODEL            (optional; defaults to DEFAULT_MODEL below)
 
 Usage:
   python digest.py            # fetch, post, update seen.json
@@ -69,14 +68,14 @@ TOPICS = [
 ]
 
 LOOKBACK_DAYS = 7                   # dev blogs post less often than news sites
-ARTICLE_CHARS = 12000               # how much of the article Grok gets to read
+ARTICLE_CHARS = 12000               # how much of the article Groq reads
 SEEN_FILE = Path(__file__).with_name("seen.json")
 SEEN_TTL_DAYS = 60
 
-# Any OpenAI-compatible chat API works. Defaults are xAI (Grok).
-#   Groq instead: LLM_BASE_URL=https://api.groq.com/openai/v1
-DEFAULT_LLM_BASE_URL = "https://api.x.ai/v1"
-DEFAULT_LLM_MODEL = "grok-3-mini"   # check xAI's docs for current model names
+# Groq API. If this model gets retired, set the LLM_MODEL repo variable to a
+# current one from https://console.groq.com/docs/models
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_MODEL = "openai/gpt-oss-120b"
 # ================================================================
 
 UA = "Mozilla/5.0 (compatible; tech-pick-bot/1.0)"
@@ -184,8 +183,16 @@ def page_text(url):
         page = http(url, timeout=10)[:600_000].decode("utf-8", "ignore")
     except Exception:
         return ""
+    # Drop code that isn't article text (CSS/JS can sit inside paragraphs on some sites).
+    page = re.sub(r"<(style|script|noscript|svg)[^>]*>.*?</\1>", " ", page, flags=re.I | re.S)
     paras = [clean(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.I | re.S)]
-    return "\n".join(p for p in paras if len(p) > 40 and not is_boilerplate(p))[:ARTICLE_CHARS]
+    return "\n".join(p for p in paras if len(p) > 40 and not is_boilerplate(p)
+                     and not looks_like_code(p))[:ARTICLE_CHARS]
+
+
+def looks_like_code(p):
+    """CSS/JS leftovers like '.css-5e6xx3{font-family:var(--...)}'."""
+    return bool(re.search(r"\.css-|var\(--|\{[^}]*:[^}]*;|function\s*\(", p))
 
 
 _BOILERPLATE = re.compile(
@@ -212,7 +219,7 @@ def fallback(it, article):
     if not paras and not is_boilerplate(it["context"]):
         paras = [it["context"]]
     it["explanation"] = "\n\n".join(paras[:3])[:1500] or "(No summary available. Open the article.)"
-    it["explanation"] += "\n-# ⚠️ Grok didn't run, so this is the article's own intro."
+    it["explanation"] += "\n-# ⚠️ Groq didn't run, so this is the article's own intro."
 
 
 EXPLAIN_PROMPT = """You explain developer news (software engineering, AI, blockchain) to a \
@@ -263,29 +270,29 @@ def explain(it):
     fallback(it, article)
     key = os.getenv("LLM_API_KEY")
     if not key:
-        print("[warn] LLM_API_KEY is not set, so Grok was skipped. Check the secret's name.",
+        print("[warn] LLM_API_KEY is not set, so Groq was skipped. Check the secret's name.",
               file=sys.stderr)
         return
-    base = (os.getenv("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).rstrip("/")
-    model = os.getenv("LLM_MODEL") or DEFAULT_LLM_MODEL
+    model = os.getenv("LLM_MODEL") or DEFAULT_MODEL
+    print(f"[info] using Groq model {model}", file=sys.stderr)
     info = article or it["context"]
     prompt = EXPLAIN_PROMPT.format(title=it["title"], source=it["source"],
                                    info=info or "(no article text available)")
-    body = {"model": model, "temperature": 0.3, "max_tokens": 2500,
+    body = {"model": model, "temperature": 0.3, "max_tokens": 4000,
             "messages": [{"role": "user", "content": prompt}]}
     try:
-        raw = http(f"{base}/chat/completions",
+        raw = http(GROQ_URL,
                    {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
                    json.dumps(body).encode(), timeout=120)
         text = json.loads(raw)["choices"][0]["message"]["content"].strip()
         if text:
             it["explanation"] = text
-            print(f"[ok] Grok ({model}) wrote {len(text)} chars", file=sys.stderr)
+            print(f"[ok] Groq ({model}) wrote {len(text)} chars", file=sys.stderr)
     except urllib.error.HTTPError as e:  # show xAI's actual error message
         detail = e.read().decode("utf-8", "ignore")[:300]
-        print(f"[warn] Grok explanation skipped: HTTP {e.code}: {detail}", file=sys.stderr)
+        print(f"[warn] Groq explanation skipped: HTTP {e.code}: {detail}", file=sys.stderr)
     except Exception as e:  # never fail the post over the explanation
-        print(f"[warn] Grok explanation skipped: {e}", file=sys.stderr)
+        print(f"[warn] Groq explanation skipped: {e}", file=sys.stderr)
 
 
 # --------------------------- Posting -----------------------------
