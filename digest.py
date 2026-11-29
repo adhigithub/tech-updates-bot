@@ -20,6 +20,7 @@ Usage:
   python digest.py --dry-run  # fetch and print, don't post or save
 """
 import email.utils
+import html
 import json
 import os
 import re
@@ -204,18 +205,55 @@ def select(items, seen):
     return picked
 
 
+def page_description(url):
+    """Best-effort: grab a page's meta/og description so we know what a link is about."""
+    try:
+        page = http(url, timeout=8)[:300_000].decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    for pat in (
+        r'<meta[^>]+(?:property|name)=["\'](?:og:|twitter:)?description["\'][^>]*content=["\']([^"\']+)',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\'](?:og:|twitter:)?description',
+    ):
+        m = re.search(pat, page, re.I)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+def add_context(items):
+    """Fill in context for items that have none (e.g. Hacker News links)."""
+    for it in items:
+        if not it["context"]:
+            it["context"] = " ".join(page_description(it["url"]).split())[:300]
+
+
+def fallback_summary(it):
+    """No LLM? Use the first sentence of the item's own description."""
+    text = it["context"]
+    if not text:
+        return ""
+    first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    return first if len(first) <= 220 else first[:217].rstrip() + "…"
+
+
 def summarize(items):
+    for it in items:  # baseline, overwritten by LLM summaries if available
+        it["summary"] = fallback_summary(it)
     key = os.getenv("LLM_API_KEY")
     if not key or not items:
+        print("[info] no LLM_API_KEY: using source descriptions", file=sys.stderr)
         return
     base = (os.getenv("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).rstrip("/")
     model = os.getenv("LLM_MODEL") or DEFAULT_LLM_MODEL
     listing = "\n".join(
         f"{i}. {it['title']} [{it['source']}] {it['context'][:200]}" for i, it in enumerate(items))
     prompt = (
-        "For each numbered tech item below, write ONE plain-English sentence (max 25 words) "
-        "on what it is and why a computer science student might care. Base it only on the "
-        "text given; don't invent details. "
+        "You write a weekly tech digest for a computer science student who wants to understand "
+        "each item WITHOUT clicking the link. For each numbered item, write 1-2 plain-English "
+        "sentences (max 40 words): what happened or what it is, then why it matters. "
+        "Explain jargon briefly. Base it only on the text given; if the text is too thin, "
+        "say what the title suggests and keep it short. Don't invent details. "
         'Return JSON exactly like {"summaries": ["...", "..."]}, same order and count.\n\n'
         + listing)
     body = {"model": model, "temperature": 0.2,
@@ -241,10 +279,9 @@ def format_digest(items):
         lines.append(f"\n**{source}**")
         for it in group:
             title = it["title"].replace("[", "(").replace("]", ")")[:200]
-            line = f"• [{title}](<{it['url']}>)"
+            lines.append(f"• **{title}** ([link](<{it['url']}>))")
             if it["summary"]:
-                line += f": {it['summary']}"
-            lines.append(line)
+                lines.append(f"> {it['summary']}")
     return "\n".join(lines)
 
 
@@ -297,6 +334,7 @@ def main():
         print("Nothing new this week.", file=sys.stderr)
         return
 
+    add_context(picked)
     summarize(picked)
     post_discord(format_digest(picked), dry_run)
     if not dry_run:
