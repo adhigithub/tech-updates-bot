@@ -25,6 +25,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
@@ -138,7 +139,7 @@ def fetch_feed(category, name, url, since):
         desc = clean(e.findtext("description") or e.findtext(f"{ATOM}summary"))[:1500]
         out.append({"id": link, "title": title, "url": link, "source": name,
                     "category": category,
-                    "context": desc, "score": score(title, desc), "what": "", "why": ""})
+                    "context": desc, "score": score(title, desc), "explanation": ""})
     return out
 
 
@@ -184,12 +185,34 @@ def page_text(url):
     except Exception:
         return ""
     paras = [clean(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.I | re.S)]
-    return "\n".join(p for p in paras if len(p) > 40)[:ARTICLE_CHARS]
+    return "\n".join(p for p in paras if len(p) > 40 and not is_boilerplate(p))[:ARTICLE_CHARS]
 
 
-def fallback(it):
-    """No LLM: the article's own description."""
-    it["explanation"] = it["context"][:1500]
+_BOILERPLATE = re.compile(
+    r"special thanks|thanks to|thank you|we thank|grateful|acknowledg|contribut(ed|ing) "
+    r"(the )?(ideas|feedback)|subscribe|cookie|all rights reserved|posted by|"
+    r"skip to content|background (starting|ending) image", re.I)
+
+
+def is_boilerplate(p):
+    """Credits, thank-yous, newsletter and cookie text: not the actual content."""
+    return bool(_BOILERPLATE.search(p))
+
+
+def fallback(it, article):
+    """No LLM: the first real paragraphs of the article (never the credits)."""
+    title_words = _words(it["title"])
+    paras = []
+    for p in article.split("\n"):
+        if len(p) < 60 or is_boilerplate(p) or p in paras:
+            continue
+        if len(p) < 150 and len(_words(p) & title_words) >= len(title_words) * 0.6:
+            continue  # just the headline repeated
+        paras.append(p)
+    if not paras and not is_boilerplate(it["context"]):
+        paras = [it["context"]]
+    it["explanation"] = "\n\n".join(paras[:3])[:1500] or "(No summary available. Open the article.)"
+    it["explanation"] += "\n-# ⚠️ Grok didn't run, so this is the article's own intro."
 
 
 EXPLAIN_PROMPT = """You explain developer news (software engineering, AI, blockchain) to a \
@@ -223,6 +246,8 @@ Why developers care: what problem it solves and who it affects.
 **Key terms**
 Bullet list of 3-5 terms from the article with one-line plain definitions.
 
+Ignore author credits, thank-you lists, reference lists and website navigation text: \
+explain the actual content. \
 Rules: use ONLY facts from the article below; never invent features, numbers or dates. \
 If the article doesn't cover a section, write one honest line saying so instead of guessing. \
 No intro or sign-off; start directly with **TL;DR**.
@@ -234,14 +259,16 @@ Article:
 
 
 def explain(it):
-    fallback(it)
+    article = page_text(it["url"])
+    fallback(it, article)
     key = os.getenv("LLM_API_KEY")
     if not key:
-        print("[info] no LLM_API_KEY: using the article's own summary", file=sys.stderr)
+        print("[warn] LLM_API_KEY is not set, so Grok was skipped. Check the secret's name.",
+              file=sys.stderr)
         return
     base = (os.getenv("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).rstrip("/")
     model = os.getenv("LLM_MODEL") or DEFAULT_LLM_MODEL
-    info = f"{it['context']}\n{page_text(it['url'])}".strip()
+    info = article or it["context"]
     prompt = EXPLAIN_PROMPT.format(title=it["title"], source=it["source"],
                                    info=info or "(no article text available)")
     body = {"model": model, "temperature": 0.3, "max_tokens": 2500,
@@ -253,6 +280,10 @@ def explain(it):
         text = json.loads(raw)["choices"][0]["message"]["content"].strip()
         if text:
             it["explanation"] = text
+            print(f"[ok] Grok ({model}) wrote {len(text)} chars", file=sys.stderr)
+    except urllib.error.HTTPError as e:  # show xAI's actual error message
+        detail = e.read().decode("utf-8", "ignore")[:300]
+        print(f"[warn] Grok explanation skipped: HTTP {e.code}: {detail}", file=sys.stderr)
     except Exception as e:  # never fail the post over the explanation
         print(f"[warn] Grok explanation skipped: {e}", file=sys.stderr)
 
