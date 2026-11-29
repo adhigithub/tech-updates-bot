@@ -31,29 +31,44 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 # ============================ CONFIG ============================
-# Tech news sites (RSS). Add or remove any you like.
+# Developer-focused sources (RSS), grouped by category.
+# Categories take turns day by day: SWE -> AI -> Blockchain -> SWE ...
+# If a feed fails, the run log shows "[warn] <name> failed"; just remove or replace it.
 FEEDS = {
-    "TechCrunch": "https://techcrunch.com/feed/",
-    "The Verge": "https://www.theverge.com/rss/index.xml",
-    "Ars Technica": "https://feeds.arstechnica.com/arstechnica/technology-lab",
-    "MIT Technology Review": "https://www.technologyreview.com/feed/",
-    "Engadget": "https://www.engadget.com/rss.xml",
+    "Software Engineering": {
+        "GitHub Changelog": "https://github.blog/changelog/feed/",
+        "InfoQ": "https://feed.infoq.com/",
+        "The New Stack": "https://thenewstack.io/feed/",
+        "Rust Blog": "https://blog.rust-lang.org/feed.xml",
+        "Python Insider": "https://blog.python.org/feeds/posts/default",
+    },
+    "AI for Developers": {
+        "Hugging Face": "https://huggingface.co/blog/feed.xml",
+        "Simon Willison": "https://simonwillison.net/atom/everything/",
+    },
+    "Blockchain": {
+        "Ethereum Foundation": "https://blog.ethereum.org/feed.xml",
+    },
 }
 
-# Words that signal "new technology / update" (boost ranking).
+# Words that signal a real dev update (boost ranking).
 NEW_TECH_WORDS = [
-    "launch", "launches", "launched", "release", "releases", "released",
-    "announce", "announces", "announced", "unveil", "unveils", "unveiled",
-    "introduces", "debuts", "new", "update", "rolls out", "beta", "first",
+    "release", "releases", "released", "launch", "launches", "launched",
+    "announce", "announces", "announcing", "introducing", "now available",
+    "generally available", "ga", "beta", "preview", "new", "update", "v\\d",
 ]
-# Topics you care about most (bigger boost).
+# Developer topics (bigger boost).
 TOPICS = [
-    "ai", "artificial intelligence", "chip", "robot", "quantum", "battery",
-    "security", "cryptography", "zero-knowledge", "blockchain", "ethereum",
-    "open source", "developer", "programming", "space", "ev",
+    "api", "sdk", "framework", "library", "open source", "compiler", "language",
+    "copilot", "actions", "cli", "database", "kubernetes", "docker", "cloud",
+    "python", "rust", "typescript", "javascript", "go", "java",
+    "llm", "model", "agent", "agents", "rag", "fine-tuning", "inference", "mcp",
+    "ethereum", "solidity", "smart contract", "zero-knowledge", "zk", "rollup",
+    "upgrade", "eip", "security", "vulnerability", "performance",
 ]
 
-LOOKBACK_DAYS = 3                   # only recent news
+LOOKBACK_DAYS = 7                   # dev blogs post less often than news sites
+ARTICLE_CHARS = 12000               # how much of the article Grok gets to read
 SEEN_FILE = Path(__file__).with_name("seen.json")
 SEEN_TTL_DAYS = 60
 
@@ -68,7 +83,8 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 
 
 def _patterns(words):
-    return [re.compile(rf"\b{re.escape(w)}\b", re.I) for w in words]
+    # entries containing "\d" are treated as regex (e.g. version numbers like v2)
+    return [re.compile(rf"\b{w if chr(92) in w else re.escape(w)}\b", re.I) for w in words]
 
 
 _NEW, _TOPIC = _patterns(NEW_TECH_WORDS), _patterns(TOPICS)
@@ -102,10 +118,10 @@ def score(title, desc):
     new = sum(1 for p in _NEW if p.search(t))
     topic = sum(1 for p in _TOPIC if p.search(t))
     title_bonus = sum(1 for p in _NEW + _TOPIC if p.search(title))  # title matters most
-    return min(new, 2) + 2 * min(topic, 3) + title_bonus
+    return 1 + min(new, 2) + 2 * min(topic, 3) + title_bonus  # curated feeds start at 1
 
 
-def fetch_feed(name, url, since):
+def fetch_feed(category, name, url, since):
     root = ET.fromstring(http(url))
     entries = root.findall(".//item") or root.findall(f"{ATOM}entry")
     out = []
@@ -121,6 +137,7 @@ def fetch_feed(name, url, since):
             continue
         desc = clean(e.findtext("description") or e.findtext(f"{ATOM}summary"))[:1500]
         out.append({"id": link, "title": title, "url": link, "source": name,
+                    "category": category,
                     "context": desc, "score": score(title, desc), "what": "", "why": ""})
     return out
 
@@ -146,19 +163,17 @@ def _words(title):
 
 
 def pick(items, seen):
-    """Best unseen item; sites take turns day by day for variety."""
-    fresh = [it for it in items if it["id"] not in seen and it["score"] > 0]
+    """Best unseen item from today's category (SWE / AI / Blockchain take turns)."""
+    fresh = [it for it in items if it["id"] not in seen]
     if not fresh:
         return None
-    sites = list(FEEDS)
-    today_site = sites[date.today().toordinal() % len(sites)]
-    best_overall = max(fresh, key=lambda x: x["score"])
-    from_today = [it for it in fresh if it["source"] == today_site]
-    best_today = max(from_today, key=lambda x: x["score"], default=None)
-    # Use today's site unless something elsewhere is clearly more relevant.
-    if best_today and best_today["score"] >= best_overall["score"] - 2:
-        return best_today
-    return best_overall
+    cats = list(FEEDS)
+    start = date.today().toordinal() % len(cats)
+    for cat in cats[start:] + cats[:start]:  # today's category, else the next one
+        pool = [it for it in fresh if it["category"] == cat]
+        if pool:
+            return max(pool, key=lambda x: x["score"])
+    return None
 
 
 # ------------------------- Explaining ----------------------------
@@ -169,12 +184,53 @@ def page_text(url):
     except Exception:
         return ""
     paras = [clean(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", page, re.I | re.S)]
-    return " ".join(p for p in paras if len(p) > 60)[:2500]
+    return "\n".join(p for p in paras if len(p) > 40)[:ARTICLE_CHARS]
 
 
 def fallback(it):
-    sentences = re.split(r"(?<=[.!?])\s", it["context"])
-    it["what"] = " ".join(sentences[:2]).strip()[:350]
+    """No LLM: the article's own description."""
+    it["explanation"] = it["context"][:1500]
+
+
+EXPLAIN_PROMPT = """You explain developer news (software engineering, AI, blockchain) to a \
+computer science student who wants to become a software engineer.
+
+Be THOROUGH: cover everything important in the article, so the reader never needs to open it. \
+But keep the language SIMPLE: short sentences, everyday words, like a friendly senior engineer \
+teaching an intern. Whenever a technical term comes up, explain it in plain words right there \
+(e.g. "an SDK, which is a ready-made toolkit for building on a platform").
+
+Write in Discord markdown, using exactly these sections:
+
+**TL;DR**
+One sentence: what happened.
+
+**What it is**
+A short paragraph explaining the thing itself in plain terms. Assume the reader has never heard of it.
+
+**What's new**
+Bullet points (•) covering EVERY notable change, feature, number or detail in the article, each explained simply.
+
+**How it works**
+A simple explanation of how it works under the hood. Use an everyday analogy if it helps.
+
+**Why it matters**
+Why developers care: what problem it solves and who it affects.
+
+**How you could use it**
+1-2 concrete ideas for using this in a real project, side project or hackathon.
+
+**Key terms**
+Bullet list of 3-5 terms from the article with one-line plain definitions.
+
+Rules: use ONLY facts from the article below; never invent features, numbers or dates. \
+If the article doesn't cover a section, write one honest line saying so instead of guessing. \
+No intro or sign-off; start directly with **TL;DR**.
+
+Headline: {title}
+Source: {source}
+Article:
+{info}"""
 
 
 def explain(it):
@@ -185,27 +241,18 @@ def explain(it):
         return
     base = (os.getenv("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).rstrip("/")
     model = os.getenv("LLM_MODEL") or DEFAULT_LLM_MODEL
-    info = clean(f"{it['context']} {page_text(it['url'])}")[:3000]
-    prompt = (
-        "You explain new technology to a first-year college student who is new to tech. "
-        "Use simple, everyday words and short sentences, like explaining to a friend. "
-        "No jargon: if a technical term is unavoidable, explain it in a few plain words. "
-        "Give:\n"
-        "- what: 2-3 short sentences on what this new technology or update is\n"
-        "- why: 1 short sentence on why it matters\n"
-        "Use only the article info below; don't invent facts.\n"
-        'Return JSON only: {"what": "...", "why": "..."}\n\n'
-        f"Headline: {it['title']}\nSource: {it['source']}\nArticle info: {info or '(none)'}")
-    body = {"model": model, "temperature": 0.3,
+    info = f"{it['context']}\n{page_text(it['url'])}".strip()
+    prompt = EXPLAIN_PROMPT.format(title=it["title"], source=it["source"],
+                                   info=info or "(no article text available)")
+    body = {"model": model, "temperature": 0.3, "max_tokens": 2500,
             "messages": [{"role": "user", "content": prompt}]}
     try:
         raw = http(f"{base}/chat/completions",
                    {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
-                   json.dumps(body).encode(), timeout=90)
-        text = json.loads(raw)["choices"][0]["message"]["content"]
-        ex = json.loads(text[text.find("{"): text.rfind("}") + 1])
-        it["what"] = str(ex.get("what", "")).strip() or it["what"]
-        it["why"] = str(ex.get("why", "")).strip()
+                   json.dumps(body).encode(), timeout=120)
+        text = json.loads(raw)["choices"][0]["message"]["content"].strip()
+        if text:
+            it["explanation"] = text
     except Exception as e:  # never fail the post over the explanation
         print(f"[warn] Grok explanation skipped: {e}", file=sys.stderr)
 
@@ -213,23 +260,42 @@ def explain(it):
 # --------------------------- Posting -----------------------------
 def format_post(it):
     title = it["title"].replace("*", "").replace("[", "(").replace("]", ")")[:200]
-    lines = [f"## 🛰️ Today's Tech Pick: {datetime.now():%a, %b %d}",
-             f"**{title}**", f"-# from {it['source']}", ""]
-    if it["what"]:
-        lines.append(it["what"])
-    if it["why"]:
-        lines += ["", f"**Why it matters:** {it['why']}"]
-    lines += ["", f"[Read the full article](<{it['url']}>)"]
-    return "\n".join(lines)[:1990]
+    return "\n".join([
+        f"## 🛰️ Today's Tech Pick: {datetime.now():%a, %b %d}",
+        f"**{title}**",
+        f"-# {it['category']} · from {it['source']}",
+        "",
+        it["explanation"],
+        "",
+        f"[Read the full article](<{it['url']}>)",
+    ])
+
+
+def chunk(text, limit=1900):
+    """Split into Discord-sized messages (2000-char limit) on line boundaries."""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:  # very long line: hard split
+            chunks.append(cur + line[:limit])
+            cur, line = "", line[limit:]
+        if len(cur) + len(line) + 1 > limit:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    return [c for c in chunks if c.strip()]
 
 
 def post_discord(text, dry_run):
     hook = os.getenv("DISCORD_WEBHOOK_URL")
-    if dry_run or not hook:
-        print(text)
-        return
-    http(hook, {"Content-Type": "application/json"},
-         json.dumps({"content": text, "allowed_mentions": {"parse": []}}).encode())
+    for part in chunk(text):
+        if dry_run or not hook:
+            print(part)
+            continue
+        http(hook, {"Content-Type": "application/json"},
+             json.dumps({"content": part, "allowed_mentions": {"parse": []}}).encode())
+        time.sleep(1)  # keep the parts in order and stay under rate limits
 
 
 def main():
@@ -237,9 +303,10 @@ def main():
     since = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
 
     items = []
-    for name, url in FEEDS.items():
+    feeds = [(cat, name, url) for cat, group in FEEDS.items() for name, url in group.items()]
+    for category, name, url in feeds:
         try:
-            got = fetch_feed(name, url, since)
+            got = fetch_feed(category, name, url, since)
             print(f"[ok] {name}: {len(got)} items", file=sys.stderr)
             items += got
         except Exception as e:  # one bad site shouldn't stop the post
